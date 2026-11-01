@@ -874,7 +874,7 @@ details.howto li { margin-bottom: 6px; }
 [dir="rtl"] .lib-pick .r-en { text-align: right; }
 
 /* ---------- Program page: thumbnails and drag to reorder ---------- */
-.p-thumb { flex: none; padding: 0; border: 0; background: none; border-radius: 10px; margin-inline-end: 8px; display: block; }
+.p-thumb { flex: none; width: 56px; height: 42px; overflow: hidden; padding: 0; border: 0; background: none; border-radius: 10px; margin-inline-end: 8px; display: block; }
 .p-thumb .thumb { width: 56px; height: 42px; border-radius: 10px; }
 .p-thumb:focus-visible { outline: 2px solid var(--plate); outline-offset: 2px; }
 .drag-h {

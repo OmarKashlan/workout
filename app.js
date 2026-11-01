@@ -844,7 +844,9 @@
     const custom = ex.photo && ex.photo.startsWith('custom:') ? ex.photo.slice(7) : '';
     const urls = photoUrls(ex.library);
     if (!custom && !urls) return '<span class="p-thumb"><span class="thumb" aria-hidden="true"></span></span>';
-    const src = custom ? `data-custom="${esc(custom)}"` : `data-srcs="${esc(urls.join('|'))}"`;
+    // data-zoom-custom, not data-custom: hydratePhotos fills every [data-custom] with a full-size
+    // photo, and that must only happen to the small .thumb inside this button.
+    const src = custom ? `data-zoom-custom="${esc(custom)}"` : `data-srcs="${esc(urls.join('|'))}"`;
     return `<button class="p-thumb" data-act="zoom" ${src} data-title="${esc(exName(ex))}" aria-label="${esc(t('previewX', exName(ex)))}">${thumbHTML(ex)}</button>`;
   }
   const setsRange = (ex) => { const tg = targetSets(ex); return tg > START_ROWS ? `${START_ROWS}–${tg}` : `${tg}`; };
@@ -2313,7 +2315,8 @@
       }
       case 'exundo': current.ex[exId].done = false; ui.open = exId; saveCurrent(); render(); break;
       case 'zoom': {
-        if (el.dataset.custom) { const u = blobUrls.get(el.dataset.custom); if (u) openViewer([u], el.dataset.title || ''); }
+        const ck = el.dataset.custom || el.dataset.zoomCustom;
+        if (ck) { const u = blobUrls.get(ck); if (u) openViewer([u], el.dataset.title || ''); }
         else if (el.dataset.srcs) openViewer(el.dataset.srcs.split('|'), el.dataset.title || '');
         break;
       }
