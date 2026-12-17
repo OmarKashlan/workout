@@ -90,7 +90,7 @@
   const ui = { tab: 'today', open: null, override: null, histMode: 'sessions', histOpen: null, intro: true, viewAnim: false, flash: null, justOpened: null, popPlate: null, coach: 'review' };
 
   // Saves that other devices should see also schedule a sync.
-  const saveProgram = () => { program.updatedAt = Date.now(); save(KEYS.program, program); scheduleSync(); };
+  const saveProgram = () => { program.updatedAt = Date.now(); save(KEYS.program, program); pruneLocalPhotos(); scheduleSync(); };
   const saveLog = () => { save(KEYS.log, log); scheduleSync(1200); };
   const saveCurrent = () => save(KEYS.current, current);
   const saveSettings = () => save(KEYS.settings, settings);
@@ -115,7 +115,7 @@
   }
   if (program.sessions) migrateProgram();
 
-  // Custom photos live in IndexedDB (too big for localStorage).
+  // Custom photos live in IndexedDB (too big for localStorage) and sync through the sync server.
   const idb = (() => {
     let dbp;
     const db = () => dbp || (dbp = new Promise((res, rej) => {
@@ -136,10 +136,81 @@
     return {
       get: (k) => run('readonly', (s) => s.get(k)),
       put: (k, v) => run('readwrite', (s) => s.put(v, k)),
+      del: (k) => run('readwrite', (s) => s.delete(k)),
       keys: () => run('readonly', (s) => s.getAllKeys())
     };
   })();
   const blobUrls = new Map();
+  const customKeyOf = (photo) => (photo && photo.startsWith('custom:') ? photo.slice(7) : null);
+  const photoKeysOf = (prog) => {
+    const out = new Set();
+    ((prog && prog.sessions) || []).forEach((s) => (s.exercises || []).forEach((ex) => {
+      const k = customKeyOf(ex && ex.photo);
+      if (k) out.add(k);
+    }));
+    return out;
+  };
+  const exPhotoKeys = (list) => {
+    const out = [];
+    (list || []).forEach((ex) => { const k = customKeyOf(ex && ex.photo); if (k && !out.includes(k)) out.push(k); });
+    return out;
+  };
+  let undoProtectedPhotos = new Set();
+  function protectUndoPhotos(keys) {
+    (keys || []).forEach((k) => { if (k) undoProtectedPhotos.add(k); });
+  }
+  function protectedLocalPhotos() {
+    const keep = photoKeysOf(program);
+    undoProtectedPhotos.forEach((k) => keep.add(k));
+    if (sheetState) {
+      const dk = sheetState.ex && customKeyOf(sheetState.ex.photo);
+      if (dk) keep.add(dk);
+      (sheetState.draftPhotos || []).forEach((k) => keep.add(k));
+    }
+    return keep;
+  }
+  async function deleteLocalPhoto(key) {
+    if (!key) return;
+    const url = blobUrls.get(key);
+    if (url) { URL.revokeObjectURL(url); blobUrls.delete(key); }
+    try { await idb.del(key); } catch (e) { /* ignore */ }
+  }
+  async function pruneLocalPhotos() {
+    try {
+      const keep = protectedLocalPhotos();
+      for (const k of await idb.keys()) {
+        if (!keep.has(k)) await deleteLocalPhoto(k);
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function releaseUndoPhotos(except) {
+    if (!undoProtectedPhotos.size) {
+      if (except && except.length) undoProtectedPhotos = new Set(except);
+      return;
+    }
+    const keep = except ? new Set(except) : new Set();
+    const had = [];
+    undoProtectedPhotos.forEach((k) => { if (!keep.has(k)) had.push(k); });
+    undoProtectedPhotos = keep;
+    if (!had.length) return;
+    const used = photoKeysOf(program);
+    if (had.some((k) => !used.has(k))) {
+      pruneLocalPhotos();
+      if (syncReady()) scheduleSync(400);
+    }
+  }
+  function cleanupDraftPhoto(state, key) {
+    if (!state || !key || !state.draftPhotos || !state.draftPhotos.includes(key)) return;
+    state.draftPhotos = state.draftPhotos.filter((k) => k !== key);
+    if (!photoKeysOf(program).has(key) && !undoProtectedPhotos.has(key)) deleteLocalPhoto(key);
+  }
+  function cleanupAllDraftPhotos(state, keepKey) {
+    if (!state || !state.draftPhotos || !state.draftPhotos.length) return;
+    const used = photoKeysOf(program);
+    const list = state.draftPhotos.slice();
+    state.draftPhotos = keepKey && list.includes(keepKey) ? [keepKey] : [];
+    list.forEach((k) => { if (k !== keepKey && !used.has(k) && !undoProtectedPhotos.has(k)) deleteLocalPhoto(k); });
+  }
 
   // ---------- Language ----------
   const L = () => settings.lang === 'ar';
@@ -325,15 +396,17 @@
 
   // ---------- Toast ----------
   let toastTimer, toastOutTimer;
-  // action: { label, fn } adds a button (used for Undo) and keeps the toast up longer.
+  // action: { label, fn, keepPhotos } adds a button (used for Undo) and keeps the toast up longer.
   function toast(msg, action) {
     const root = $('#toast-root');
-    root.innerHTML = `<div class="toast${action ? ' has-act' : ''}" role="status"><span>${esc(msg)}</span>${action ? `<button type="button" class="toast-act">${ICON.undo}${esc(action.label)}</button>` : ''}</div>`;
     clearTimeout(toastTimer); clearTimeout(toastOutTimer);
-    if (action) $('.toast-act', root).addEventListener('click', () => { clearTimeout(toastTimer); clearTimeout(toastOutTimer); root.innerHTML = ''; action.fn(); });
+    const keep = action && action.keepPhotos && action.keepPhotos.length ? action.keepPhotos : null;
+    releaseUndoPhotos(keep);
+    root.innerHTML = `<div class="toast${action ? ' has-act' : ''}" role="status"><span>${esc(msg)}</span>${action ? `<button type="button" class="toast-act">${ICON.undo}${esc(action.label)}</button>` : ''}</div>`;
+    if (action) $('.toast-act', root).addEventListener('click', () => { clearTimeout(toastTimer); clearTimeout(toastOutTimer); root.innerHTML = ''; action.fn(); releaseUndoPhotos(); });
     const life = action ? 8000 : 2600;
     toastOutTimer = setTimeout(() => { const el = $('.toast', root); if (el) el.classList.add('out'); }, life);
-    toastTimer = setTimeout(() => { root.innerHTML = ''; }, life + 300);
+    toastTimer = setTimeout(() => { root.innerHTML = ''; releaseUndoPhotos(); }, life + 300);
   }
 
   // ---------- Body map ----------
@@ -402,15 +475,50 @@
       <span class="phase" aria-hidden="true"><span>${t('startPh')}</span><span>${t('endPh')}</span></span>
       <span class="hint">${ICON.expand}${t('tapEnlarge')}</span></div>`;
   }
+  const photoFetches = new Map();
+  async function fetchRemotePhoto(key) {
+    if (!syncReady() || !navigator.onLine) return null;
+    if (photoFetches.has(key)) return photoFetches.get(key);
+    const p = (async () => {
+      try {
+        const c = settings.sync;
+        const res = await fetch(`${c.url}/v1/photos/${encodeURIComponent(key)}`, {
+          method: 'GET', cache: 'no-store',
+          headers: { Authorization: `Bearer ${c.code}` }
+        });
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        if (!blob || !blob.size) return null;
+        await idb.put(key, blob);
+        return blob;
+      } catch (e) { return null; }
+      finally { photoFetches.delete(key); }
+    })();
+    photoFetches.set(key, p);
+    return p;
+  }
+  async function getOrFetchPhoto(key) {
+    let blob = await idb.get(key);
+    if (!blob) blob = await fetchRemotePhoto(key);
+    return blob || null;
+  }
   async function hydratePhotos(root = document) {
-    for (const el of root.querySelectorAll('[data-custom]')) {
+    const nodes = [...root.querySelectorAll('[data-custom]')];
+    await Promise.all(nodes.map(async (el) => {
       const key = el.dataset.custom;
       try {
         let url = blobUrls.get(key);
-        if (!url) { const blob = await idb.get(key); if (!blob) throw new Error('missing'); url = URL.createObjectURL(blob); blobUrls.set(key, url); }
-        el.innerHTML = `<img src="${url}" alt="${esc(t('yourPhoto'))}">`;
-      } catch (e) { el.innerHTML = `<div class="ph">${t('photoMissing')}</div>`; }
-    }
+        if (!url) {
+          const blob = await getOrFetchPhoto(key);
+          if (!blob) throw new Error('missing');
+          url = blobUrls.get(key) || URL.createObjectURL(blob);
+          blobUrls.set(key, url);
+        }
+        if (el.isConnected) el.innerHTML = `<img src="${url}" alt="${esc(t('yourPhoto'))}">`;
+      } catch (e) {
+        if (el.isConnected) el.innerHTML = `<div class="ph">${t('photoMissing')}</div>`;
+      }
+    }));
   }
   // Size each photo box to its picture so tall photos aren't cut off.
   document.addEventListener('load', (e) => {
@@ -468,24 +576,38 @@
   }
   async function photoStatus() {
     const urls = await photoList();
-    if (!('caches' in window)) return { ok: 0, total: urls.length };
+    const custom = [...photoKeysOf(program)];
     let ok = 0;
-    for (const u of urls) if (await caches.match(u)) ok++;
-    return { ok, total: urls.length };
+    if ('caches' in window) for (const u of urls) if (await caches.match(u)) ok++;
+    if (custom.length) {
+      const localSet = new Set(await idb.keys().catch(() => []));
+      for (const k of custom) if (localSet.has(k)) ok++;
+    }
+    return { ok, total: urls.length + custom.length };
   }
   async function prefetchPhotos() {
     const urls = await photoList();
-    if (!('caches' in window) || !urls.length) return { ok: 0, total: urls.length };
-    const cache = await caches.open(PHOTO_CACHE);
+    const custom = [...photoKeysOf(program)];
     let ok = 0;
-    await Promise.all(urls.map(async (u) => {
-      try {
-        if (await caches.match(u)) { ok++; return; }
-        const r = await fetch(u, { mode: 'cors' });
-        if (r.ok) { await cache.put(u, r); ok++; }
-      } catch (e) { /* offline */ }
-    }));
-    return { ok, total: urls.length };
+    if ('caches' in window && urls.length) {
+      const cache = await caches.open(PHOTO_CACHE);
+      await Promise.all(urls.map(async (u) => {
+        try {
+          if (await caches.match(u)) { ok++; return; }
+          const r = await fetch(u, { mode: 'cors' });
+          if (r.ok) { await cache.put(u, r); ok++; }
+        } catch (e) { /* offline */ }
+      }));
+    }
+    if (custom.length) {
+      const localSet = new Set(await idb.keys().catch(() => []));
+      await Promise.all(custom.map(async (k) => {
+        if (localSet.has(k)) { ok++; return; }
+        const blob = await fetchRemotePhoto(k);
+        if (blob) ok++;
+      }));
+    }
+    return { ok, total: urls.length + custom.length };
   }
 
   // ---------- Workout state ----------
@@ -1210,6 +1332,7 @@
   // ---------- Sheets ----------
   let sheetState = null, sheetCloseTimer = null;
   function openSheet(html, state) {
+    if (sheetState && sheetState !== state) cleanupAllDraftPhotos(sheetState);
     sheetState = state || null;
     const root = $('#sheet-root');
     clearTimeout(sheetCloseTimer);
@@ -1223,6 +1346,7 @@
   }
   function closeSheet(fromPop) {
     const root = $('#sheet-root');
+    cleanupAllDraftPhotos(sheetState);
     sheetState = null;
     if (!root.innerHTML || root.classList.contains('closing')) return;
     ovClose(fromPop);
@@ -1307,9 +1431,11 @@
   }
   function swapDraft(d, libId) {
     const old = d.ex;
+    const prevDraft = customKeyOf(old && old.photo);
     const fresh = newExerciseDraft(d.sessionId, libId).ex;
     if (!d.swapFrom) d.swapFrom = exName(old);
     d.ex = Object.assign(fresh, { id: old.id, sets: old.sets, reps: old.reps, rest: old.rest, supersetWithNext: !!old.supersetWithNext });
+    cleanupDraftPhoto(d, prevDraft);
     d.swapped = true;
     d.libMode = null;
   }
@@ -1415,8 +1541,11 @@
     }
     // The same exercise in another session is the same machine, so it gets the same unit.
     sessions().forEach((s2) => s2.exercises.forEach((e) => { if (e.id === ex.id) { if (ex.unit === 'lb') e.unit = 'lb'; else delete e.unit; } }));
-    saveProgram();
+    const kept = customKeyOf(ex.photo);
+    cleanupAllDraftPhotos(d, kept);
+    d.draftPhotos = [];
     closeSheet();
+    saveProgram();
     render();
     toast(d.isNew ? t('addedTo', exName(ex), sName(s)) : d.swapped ? t('swapSaved', d.swapFrom, exName(ex)) : t('exSaved'));
     if (navigator.onLine) prefetchPhotos();
@@ -1865,14 +1994,16 @@
       const s = sessionById($('#import-target').value);
       const mode = (document.querySelector('input[name="import-mode"]:checked') || {}).value || 'replace';
       const before = clone(s.exercises);
+      const keepPhotos = exPhotoKeys(before);
       if (mode === 'replace') s.exercises = [];
       p.exercises.forEach((ex) => {
         let id = ex.id, n = 2;
         while (s.exercises.some((e) => e.id === id)) id = `${ex.id}-${n++}`;
         s.exercises.push(Object.assign({}, clone(ex), { id }));
       });
+      protectUndoPhotos(keepPhotos);
       saveProgram(); closeSheet(); render();
-      toast(mode === 'replace' ? t('replacedN', sName(s), p.exercises.length) : t('addedN', p.exercises.length, sName(s)), { label: t('undo'), fn: () => {
+      toast(mode === 'replace' ? t('replacedN', sName(s), p.exercises.length) : t('addedN', p.exercises.length, sName(s)), { label: t('undo'), keepPhotos, fn: () => {
         const s2 = sessionById(s.id); if (!s2) return;
         s2.exercises = before; saveProgram(); render(); toast(t('restoredX', sName(s2)));
       } });
@@ -1889,8 +2020,11 @@
   async function backupData() {
     const photos = {};
     try {
+      const used = photoKeysOf(program);
       for (const k of await idb.keys()) {
+        if (!used.has(k)) continue;
         const blob = await idb.get(k);
+        if (!blob) continue;
         photos[k] = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(blob); });
       }
     } catch (e) { /* no photos */ }
@@ -1926,7 +2060,11 @@
       program = data.program; log = data.log; body = data.body || body;
       settings = Object.assign({}, SETTINGS_DEFAULT, data.settings || {});
       settings.profile = Object.assign({}, DEFAULT_PROFILE, settings.profile || {});
-      for (const [k, url] of Object.entries(data.photos || {})) await idb.put(k, await (await fetch(url)).blob());
+      for (const [k, url] of Object.entries(data.photos || {})) {
+        const oldUrl = blobUrls.get(k);
+        if (oldUrl) { URL.revokeObjectURL(oldUrl); blobUrls.delete(k); }
+        await idb.put(k, await (await fetch(url)).blob());
+      }
       migrateProgram();
       settings.sharedAt = Date.now();
       saveProgram(); saveLog(); saveSettings(); saveBody();
@@ -1936,13 +2074,17 @@
     } catch (e) { toast(t('notBackup')); }
   }
   async function saveOwnPhoto(file) {
-    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); });
+    const objUrl = URL.createObjectURL(file);
+    let img;
+    try {
+      img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = objUrl; });
+    } finally { URL.revokeObjectURL(objUrl); }
     const scale = Math.min(1, 900 / Math.max(img.width, img.height));
     const c = document.createElement('canvas');
     c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.8));
-    const key = `p${Date.now()}`;
+    const blob = await new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode'))), 'image/jpeg', 0.8));
+    const key = `p${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     await idb.put(key, blob);
     return key;
   }
@@ -1951,6 +2093,14 @@
   // Everything except the in-progress workout and device-only settings (theme, language, screen) is synced.
   const SHARED_KEYS = ['profile', 'blockWeeks', 'blockStart', 'deload'];
   let syncTimer = null, syncBusy = false, syncAgain = false, syncState = null, pendingRender = false;
+  // Track recently uploaded/deleted photo keys so KV list() eventual consistency (~60s) doesn't cause stale retries or missed deletes.
+  const RECENT_PHOTO_TTL = 120000;
+  const recentUploadedPhotos = new Map();
+  const recentDeletedPhotos = new Map();
+  function pruneRecentMap(map) {
+    const cutoff = Date.now() - RECENT_PHOTO_TTL;
+    for (const [k, ts] of map) if (ts < cutoff) map.delete(k);
+  }
   const syncReady = () => !!(settings.sync && settings.sync.url && settings.sync.code);
   function scheduleSync(delay = 2500) {
     if (!syncReady()) return;
@@ -2017,6 +2167,55 @@
     if (!res.ok && res.status !== 409) throw new Error(data && data.error ? data.error : t('errServer', res.status));
     return { status: res.status, data };
   }
+  async function syncPhotoList() {
+    const c = settings.sync;
+    let res;
+    try {
+      res = await fetch(`${c.url}/v1/photos`, {
+        method: 'GET', cache: 'no-store',
+        headers: { Authorization: `Bearer ${c.code}` }
+      });
+    } catch (e) { throw new Error(t('errNoServer')); }
+    if (res.status === 404) return null; // older sync server without photo endpoints
+    if (res.status === 401 || res.status === 403) throw new Error(t('errWrongCode'));
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data && data.error ? data.error : t('errServer', res.status));
+    return new Set(data && Array.isArray(data.keys) ? data.keys : []);
+  }
+  async function syncPhotoUpload(key, blob) {
+    const c = settings.sync;
+    let res;
+    try {
+      res = await fetch(`${c.url}/v1/photos/${encodeURIComponent(key)}`, {
+        method: 'PUT', cache: 'no-store',
+        headers: { Authorization: `Bearer ${c.code}`, 'Content-Type': blob.type || 'image/jpeg' },
+        body: blob
+      });
+    } catch (e) { throw new Error(t('errNoServer')); }
+    if (res.status === 401 || res.status === 403) throw new Error(t('errWrongCode'));
+    if (res.status === 404) return false;
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data && data.error ? data.error : t('errServer', res.status));
+    recentDeletedPhotos.delete(key);
+    recentUploadedPhotos.set(key, Date.now());
+    return true;
+  }
+  async function syncPhotoDelete(key) {
+    const c = settings.sync;
+    let res;
+    try {
+      res = await fetch(`${c.url}/v1/photos/${encodeURIComponent(key)}`, {
+        method: 'DELETE', cache: 'no-store',
+        headers: { Authorization: `Bearer ${c.code}` }
+      });
+    } catch (e) { return false; }
+    if (res.ok || res.status === 404) {
+      recentUploadedPhotos.delete(key);
+      recentDeletedPhotos.set(key, Date.now());
+      return true;
+    }
+    return false;
+  }
   function syncStatusText() {
     if (!syncReady()) return t('notSetUp');
     if (syncState === 'busy') return t('syncing');
@@ -2033,19 +2232,61 @@
     const countBefore = log.sessions.length;
     let changed = false;
     try {
+      pruneRecentMap(recentUploadedPhotos);
+      pruneRecentMap(recentDeletedPhotos);
+      let remotePhotos = undefined;
+      const ensureRemotePhotos = async () => {
+        if (remotePhotos === undefined) remotePhotos = await syncPhotoList();
+        return remotePhotos;
+      };
+      const uploadNeededPhotos = async (prog) => {
+        const needed = photoKeysOf(prog);
+        if (!needed.size) return;
+        const remoteSet = await ensureRemotePhotos();
+        if (!remoteSet) return;
+        for (const k of needed) {
+          if ((remoteSet.has(k) && !recentDeletedPhotos.has(k)) || recentUploadedPhotos.has(k)) continue;
+          const blob = await idb.get(k);
+          if (!blob) continue;
+          const ok = await syncPhotoUpload(k, blob);
+          if (!ok) { remotePhotos = null; return; }
+          remoteSet.add(k);
+        }
+      };
+      let synced = false;
       for (let attempt = 0; attempt < 3; attempt++) {
         const got = await syncApi('GET');
         const remote = got.data && typeof got.data === 'object' ? got.data : { rev: 0, data: null };
         const merged = mergePayload(localPayload(), remote.data);
         if (applyPayload(merged)) changed = true;
-        if (remote.data && JSON.stringify(merged) === JSON.stringify(remote.data)) break;
+        await uploadNeededPhotos(merged.program);
+        if (remote.data && JSON.stringify(merged) === JSON.stringify(remote.data)) { synced = true; break; }
         const put = await syncApi('PUT', { baseRev: remote.rev || 0, data: merged });
         if (put.status === 409) continue;
+        synced = true;
         break;
+      }
+      if (synced) {
+        const needed = photoKeysOf(program);
+        const remoteSet = await ensureRemotePhotos();
+        if (remoteSet) {
+          const localSet = new Set(await idb.keys().catch(() => []));
+          for (const k of needed) {
+            if (localSet.has(k)) continue;
+            const blob = await fetchRemotePhoto(k);
+            if (blob) { localSet.add(k); changed = true; }
+          }
+          const toCheck = new Set([...remoteSet, ...recentUploadedPhotos.keys()]);
+          for (const k of toCheck) {
+            if (needed.has(k) || undoProtectedPhotos.has(k) || recentDeletedPhotos.has(k)) continue;
+            await syncPhotoDelete(k);
+          }
+        }
+        await pruneLocalPhotos();
       }
       settings.sync.lastSync = Date.now();
       settings.sync.lastError = null;
-      if (manual || log.sessions.length > countBefore) toast(log.sessions.length > countBefore ? t('syncPulled') : t('syncDone'));
+      if (manual || (log.sessions.length > countBefore && !undoProtectedPhotos.size)) toast(log.sessions.length > countBefore ? t('syncPulled') : t('syncDone'));
     } catch (e) {
       settings.sync.lastError = e.message;
       if (manual) toast(t('syncErr', e.message));
@@ -2090,6 +2331,8 @@
       } catch (e) { toast(t('syncErr', t('errNoServer'))); return; }
       code = newCode();
     }
+    recentUploadedPhotos.clear();
+    recentDeletedPhotos.clear();
     settings.sync = { url, code, lastSync: null, lastError: null };
     saveSettings();
     render();
@@ -2111,6 +2354,8 @@
     const url = normUrl(p.get('sync')), code = (p.get('code') || '').trim();
     history.replaceState(null, '', location.pathname + location.search);
     if (url && code && !urlProblem(url) && confirm(t('connectQ'))) {
+      recentUploadedPhotos.clear();
+      recentDeletedPhotos.clear();
       settings.sync = { url, code, lastSync: null, lastError: null };
       saveSettings();
       if (ui.tab === 'settings') render();
@@ -2316,7 +2561,14 @@
       case 'exundo': current.ex[exId].done = false; ui.open = exId; saveCurrent(); render(); break;
       case 'zoom': {
         const ck = el.dataset.custom || el.dataset.zoomCustom;
-        if (ck) { const u = blobUrls.get(ck); if (u) openViewer([u], el.dataset.title || ''); }
+        if (ck) {
+          let u = blobUrls.get(ck);
+          if (!u) {
+            const blob = await getOrFetchPhoto(ck);
+            if (blob) { u = blobUrls.get(ck) || URL.createObjectURL(blob); blobUrls.set(ck, u); }
+          }
+          if (u) openViewer([u], el.dataset.title || '');
+        }
         else if (el.dataset.srcs) openViewer(el.dataset.srcs.split('|'), el.dataset.title || '');
         break;
       }
@@ -2345,7 +2597,12 @@
       case 'add-ex': sheetState = { sessionId: sid }; sheetLibrary('add', sid); break;
       case 'blank-ex': sheetEditExercise(newExerciseDraft(sheetState.libSession, null)); break;
       case 'lib-choose': {
-        if (sheetState && sheetState.libMode === 'photo' && sheetState.ex) { sheetState.ex.library = el.dataset.lib; delete sheetState.ex.photo; sheetState.libMode = null; sheetEditExercise(sheetState); }
+        if (sheetState && sheetState.libMode === 'photo' && sheetState.ex) {
+          const prevDraft = customKeyOf(sheetState.ex.photo);
+          sheetState.ex.library = el.dataset.lib; delete sheetState.ex.photo; sheetState.libMode = null;
+          cleanupDraftPhoto(sheetState, prevDraft);
+          sheetEditExercise(sheetState);
+        }
         else if (sheetState && sheetState.libMode === 'swap' && sheetState.ex) { swapDraft(sheetState, el.dataset.lib); sheetEditExercise(sheetState); }
         else { const d = newExerciseDraft(sheetState.libSession, el.dataset.lib); d.fromLib = true; sheetEditExercise(d); }
         break;
@@ -2356,16 +2613,26 @@
       case 'lib-muscle': setLibFilter('muscle', el.dataset.v, el); break;
       case 'lib-eq': setLibFilter('eq', el.dataset.v, el); break;
       case 'lib-more': ui.lib.shown += LIB_PAGE; renderLibResults(); break;
-      case 'back-to-lib': sheetState = { sessionId: sheetState.sessionId }; sheetLibrary('add', sheetState.sessionId); break;
+      case 'back-to-lib': cleanupAllDraftPhotos(sheetState); sheetState = { sessionId: sheetState.sessionId }; sheetLibrary('add', sheetState.sessionId); break;
       case 'lib-photo': readExerciseForm(); sheetLibrary('photo', sheetState.sessionId); break;
       case 'swap-ex': readExerciseForm(); Object.assign(ui.lib, { q: '', muscle: swapMuscle(sheetState.ex), eq: 'all', all: false }); sheetLibrary('swap', sheetState.sessionId); break;
       case 'back-to-edit': sheetState.libMode = null; sheetEditExercise(sheetState); break;
-      case 'no-photo': readExerciseForm(); sheetState.ex.library = null; delete sheetState.ex.photo; sheetEditExercise(sheetState); break;
+      case 'no-photo': {
+        readExerciseForm();
+        const prevDraft = customKeyOf(sheetState.ex.photo);
+        sheetState.ex.library = null; delete sheetState.ex.photo;
+        cleanupDraftPhoto(sheetState, prevDraft);
+        sheetEditExercise(sheetState);
+        break;
+      }
       case 'delete-ex': {
         if (!confirm(t('deleteExQ'))) break;
         const s = sessionById(sheetState.sessionId); const i = s.exercises.findIndex((x) => x.id === sheetState.origId);
-        const [gone] = s.exercises.splice(i, 1); saveProgram(); closeSheet(); render();
-        toast(t('exDeleted', exName(gone)), { label: t('undo'), fn: () => {
+        const [gone] = s.exercises.splice(i, 1);
+        const keepPhotos = exPhotoKeys([gone]);
+        protectUndoPhotos(keepPhotos);
+        closeSheet(); saveProgram(); render();
+        toast(t('exDeleted', exName(gone)), { label: t('undo'), keepPhotos, fn: () => {
           const s2 = sessionById(s.id);
           if (!s2 || s2.exercises.some((x) => x.id === gone.id)) return;
           s2.exercises.splice(Math.min(i, s2.exercises.length), 0, gone); saveProgram(); render(); toast(t('restoredX', exName(gone)));
@@ -2392,8 +2659,11 @@
       case 'delete-session': {
         if (!confirm(t('deleteSessionQ'))) break;
         const i = program.sessions.findIndex((s) => s.id === sheetState.sessionId);
-        const [gone] = program.sessions.splice(i, 1); saveProgram(); closeSheet(); render();
-        toast(t('sessionDeleted', sName(gone)), { label: t('undo'), fn: () => {
+        const [gone] = program.sessions.splice(i, 1);
+        const keepPhotos = exPhotoKeys(gone.exercises);
+        protectUndoPhotos(keepPhotos);
+        closeSheet(); saveProgram(); render();
+        toast(t('sessionDeleted', sName(gone)), { label: t('undo'), keepPhotos, fn: () => {
           if (sessionById(gone.id)) return;
           program.sessions.splice(Math.min(i, program.sessions.length), 0, gone); saveProgram(); render(); toast(t('restoredX', sName(gone)));
         } });
@@ -2416,7 +2686,7 @@
       case 'sync-make': makeSyncCode(); break;
       case 'sync-now': runSync(true); break;
       case 'sync-link': copySyncLink(); break;
-      case 'sync-off': if (confirm(t('offQ'))) { settings.syncLast = { url: settings.sync.url, code: settings.sync.code }; settings.sync = null; saveSettings(); render(); toast(t('syncOff')); } break;
+      case 'sync-off': if (confirm(t('offQ'))) { recentUploadedPhotos.clear(); recentDeletedPhotos.clear(); settings.syncLast = { url: settings.sync.url, code: settings.sync.code }; settings.sync = null; saveSettings(); render(); toast(t('syncOff')); } break;
       case 'prefetch': {
         if (!navigator.onLine) { toast(t('offline')); break; }
         el.disabled = true; el.textContent = t('downloading');
@@ -2457,8 +2727,22 @@
     if (el.dataset.act === 'restore' && el.files[0]) { await restore(el.files[0]); el.value = ''; }
     if (el.dataset.act === 'own-photo' && el.files[0]) {
       readExerciseForm();
-      try { const key = await saveOwnPhoto(el.files[0]); sheetState.ex.photo = `custom:${key}`; sheetEditExercise(sheetState); }
+      const draft = sheetState;
+      const prevDraft = draft && draft.ex ? customKeyOf(draft.ex.photo) : null;
+      try {
+        const key = await saveOwnPhoto(el.files[0]);
+        if (sheetState === draft && draft && draft.ex) {
+          if (!draft.draftPhotos) draft.draftPhotos = [];
+          draft.draftPhotos.push(key);
+          draft.ex.photo = `custom:${key}`;
+          if (prevDraft && prevDraft !== key) cleanupDraftPhoto(draft, prevDraft);
+          sheetEditExercise(draft);
+        } else {
+          deleteLocalPhoto(key);
+        }
+      }
       catch (err) { toast(t('photoReadFail')); }
+      el.value = '';
     }
   });
   document.addEventListener('submit', (e) => {
@@ -2503,10 +2787,11 @@
   if (current) wakeOn();
   readSyncLink();
   if (syncReady()) setTimeout(() => runSync(false), 400);
+  else setTimeout(() => pruneLocalPhotos(), 1200);
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) toast(t('appUpdated')); });
     navigator.serviceWorker.register('sw.js').then(() => { if (navigator.onLine) prefetchPhotos(); }).catch(() => {});
   }
-  window.__app = { get program() { return program; }, get log() { return log; }, get settings() { return settings; }, render, runSync: () => runSync(true), mergePayload, exStatuses: () => Object.fromEntries(exStatuses()), coachPrompt: (p, n) => coachPrompt(p || 'review', n || '') };
+  window.__app = { get program() { return program; }, get log() { return log; }, get settings() { return settings; }, render, runSync: (manual = true) => runSync(manual), mergePayload, exStatuses: () => Object.fromEntries(exStatuses()), coachPrompt: (p, n) => coachPrompt(p || 'review', n || '') };
 })();
